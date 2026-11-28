@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import qrcode
 
 from fastapi import APIRouter, HTTPException, Depends, Header
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from pwdlib import PasswordHash
@@ -124,6 +124,17 @@ class PostCreateNutricionistBodyRequest(BaseModel):
         return clean_full_name(value)
 
 #region Helpers
+
+class PatchUserSettingsBodyRequest(BaseModel):
+    """Configuracoes do usuario alteraveis por PATCH /user/{user_id}/settings.
+
+    StrictBool: so aceita true/false JSON ("true", 1 e afins sao recusados com
+    422). extra="forbid": nenhum outro campo pode ser alterado por esta rota.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    require_manual_food_selection: StrictBool
 
 def nutricionist_validate_format(nuricionist_crn: str):
     crn_pattern = r"^CRN-\d{1} \d{5}$"
@@ -397,6 +408,44 @@ def get_user_balance(user_id: int, db: DbDependency):
             "balance_name": balance.name if balance else None,
             "balance_ids": balance_ids,
         },
+        success=True,
+    )
+
+def serialize_user_settings(user: User) -> dict:
+    """Configuracoes individuais do usuario (valor efetivamente armazenado)."""
+    return {"require_manual_food_selection": bool(user.require_manual_food_selection)}
+
+@router.get("/user/{user_id}/settings")
+def get_user_settings(user_id: int, db: DbDependency):
+    """Individual settings of a user.
+
+    require_manual_food_selection=true makes every food recognition require
+    the manual confirmation on the scale, regardless of the confidence.
+    """
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    return ReturnModel(
+        message="User settings getted successfully",
+        data=serialize_user_settings(user),
+        success=True,
+    )
+
+@router.patch("/user/{user_id}/settings")
+def update_user_settings(user_id: int, body: PatchUserSettingsBodyRequest, db: DbDependency):
+    """Updates the individual settings of a user (only require_manual_food_selection)."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    user.require_manual_food_selection = body.require_manual_food_selection
+    db.commit()
+    db.refresh(user)
+
+    return ReturnModel(
+        message="User settings updated successfully",
+        data=serialize_user_settings(user),
         success=True,
     )
 

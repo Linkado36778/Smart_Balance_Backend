@@ -43,6 +43,10 @@ async def recognize_food_from_image(user_id: int, db: DbDependency, file: Upload
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found.")
 
+    # Preferencia individual; a decisao final (rejeicao > preferencia >
+    # confianca > ambiguidade) e centralizada em SiglIp._decide_recognition.
+    require_manual_selection = bool(db_user.require_manual_food_selection)
+
     try:
         contents = await file.read()
 
@@ -53,9 +57,15 @@ async def recognize_food_from_image(user_id: int, db: DbDependency, file: Upload
         current_path = save_temp_image(user_id, contents)
 
         if previous_path:
-            result = recognize_changed_foods(previous_path, current_path, db, user_id=user_id)
+            result = recognize_changed_foods(
+                previous_path, current_path, db, user_id=user_id,
+                require_manual_selection=require_manual_selection,
+            )
         else:
-            recognition = image_recognition_endpoint(contents, db, user_id=user_id)
+            recognition = image_recognition_endpoint(
+                contents, db, user_id=user_id,
+                require_manual_selection=require_manual_selection,
+            )
 
             result = {
                 "changed": False,
@@ -88,6 +98,10 @@ async def recognize_food_from_image_weight(user_id: int, db: DbDependency, file:
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found.")
 
+    # Preferencia individual; a decisao final (rejeicao > preferencia >
+    # confianca > ambiguidade) e centralizada em SiglIp._decide_recognition.
+    require_manual_selection = bool(db_user.require_manual_food_selection)
+
     try:
         contents = await file.read()
 
@@ -98,9 +112,15 @@ async def recognize_food_from_image_weight(user_id: int, db: DbDependency, file:
         current_path = save_temp_image(user_id, contents)
 
         if previous_path:
-            result = recognize_changed_foods(previous_path, current_path, db, weight=weight, user_id=user_id)
+            result = recognize_changed_foods(
+                previous_path, current_path, db, weight=weight, user_id=user_id,
+                require_manual_selection=require_manual_selection,
+            )
         else:
-            recognition = image_recognition_endpoint(contents, db, weight=weight, user_id=user_id)
+            recognition = image_recognition_endpoint(
+                contents, db, weight=weight, user_id=user_id,
+                require_manual_selection=require_manual_selection,
+            )
 
             result = {
                 "changed": False,

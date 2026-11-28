@@ -162,6 +162,12 @@ POSTGRES_PASSWORD=change-this-password
 POSTGRES_HOST=db
 POSTGRES_PORT=5432
 BASE_URL=http://localhost:8000
+
+# Reconhecimento de alimentos (opcionais; padroes abaixo) - veja a secao 12
+RECOGNITION_NEG_MAX=0.50
+RECOGNITION_FOOD_MIN=0.35
+RECOGNITION_MIN_MARGIN=0.10
+RECOGNITION_MIN_AUTO_CONFIDENCE=0.70
 ```
 
 Essas variaveis sao usadas pelo Docker Compose para criar o banco PostgreSQL e montar a URL de conexao da API:
@@ -635,6 +641,148 @@ Os testes SigLIP usam o modelo do cache local (`HF_HUB_OFFLINE=1`) e sao
 pulados automaticamente se ele nao estiver baixado. Outro nome de banco pode
 ser usado com `TEST_POSTGRES_DB=<nome>_test`. O resultado da ultima auditoria
 esta em `RELATORIO_AUDITORIA_ENDPOINTS.md`.
+
+### 12. Reconhecimento: imagens sem alimento e selecao manual
+
+Os dois endpoints de reconhecimento (`POST /food-recognition/image` e
+`POST /food-recognition/image/weight`) usam a mesma decisao, centralizada em
+`SiglIp/test_01_Siglip.py::_decide_recognition`. No fluxo de regiao alterada
+(segunda imagem em diante), a decisao e tomada sobre o **recorte** enviado ao
+modelo, e nao sobre a imagem inteira: um recorte so com a mao, o fundo ou um
+objeto e rejeitado mesmo que outra parte da foto tenha alimento.
+
+**Deteccao de imagens sem alimento.** Alem dos prompts dos alimentos
+(`Food.model_label`), o mesmo modelo SigLIP pontua uma lista fixa de prompts
+negativos (`NEGATIVE_PROMPTS`: objeto que nao e alimento, prato/tigela vazios,
+mesa ou superficie vazia, teclado, aparelho eletronico, mao sem alimento,
+utensilios vazios, balanca vazia, ambiente, paisagem, embalagem, papel, imagem
+borrada). Os embeddings ficam no mesmo cache de texto (`_text_embedding_cache`)
+e sao calculados uma unica vez, nao a cada requisicao. Uma unica passada gera
+duas metricas separadas:
+
+| Metrica | Calculo | Uso |
+|---|---|---|
+| Probabilidade de dominio | softmax **conjunto** (alimentos + negativos) | decide se ha alimento na imagem (`domain`) |
+| Confianca de reconhecimento | softmax **so dos alimentos** (mesmo valor de antes) | campo `confidence` e limite de 70% |
+
+Ordem da decisao (a primeira regra que se aplica vence):
+
+1. prompt negativo mais provavel >= `RECOGNITION_NEG_MAX`: **rejeitada** (`not_food`)
+2. soma das probabilidades dos alimentos < `RECOGNITION_FOOD_MIN`: **rejeitada** (`low_food_score`)
+3. usuario com `require_manual_food_selection = true`: selecao manual (`user_preference`)
+4. `confidence` < `RECOGNITION_MIN_AUTO_CONFIDENCE`: selecao manual (`low_confidence`)
+5. diferenca entre os dois melhores alimentos < `RECOGNITION_MIN_MARGIN`: selecao manual (`ambiguous`)
+6. nenhuma das anteriores: reconhecimento automatico
+
+**Rejeicao e selecao manual sao coisas diferentes.** A rejeicao significa que
+nao ha alimento na imagem: nao ha alimento reconhecido nem candidatos, e ela
+vale mesmo para o usuario com selecao manual obrigatoria. A selecao manual
+significa que ha alimento, mas o usuario precisa confirma-lo entre ate 5
+candidatos. Detalhes:
+
+- Com um unico candidato nao existe segundo colocado: `margin` fica `null` e a
+  regra 5 nao se aplica.
+- Com os padroes, uma confianca >= 0.70 implica margem >= 0.40, entao a regra
+  de margem so muda a decisao quando a confianca ja e baixa (ou se
+  `RECOGNITION_MIN_MARGIN` for elevada).
+- A comparacao com 0.70 e feita em float32, como no firmware: 0.70 exato e
+  automatico nos dois lados.
+- Imagens de alimentos **fora do catalogo** (ex.: lamen em tigela) podem ser
+  rejeitadas, pois nenhum prompt positivo as descreve.
+
+**Variaveis de ambiente** (`.env.example`; lidas e validadas uma vez no
+startup; valor invalido impede a API de iniciar; vazio usa o padrao):
+
+| Variavel | Padrao | Faixa | Efeito de aumentar |
+|---|---:|---|---|
+| `RECOGNITION_NEG_MAX` | 0.50 | (0, 1] | rejeita menos por prompt negativo dominante |
+| `RECOGNITION_FOOD_MIN` | 0.35 | [0, 1) | rejeita mais imagens com pouca evidencia de alimento |
+| `RECOGNITION_MIN_MARGIN` | 0.10 | [0, 1) | mais resultados considerados ambiguos |
+| `RECOGNITION_MIN_AUTO_CONFIDENCE` | 0.70 | [0, 1] | mais selecoes manuais |
+
+Os valores sao pontos de partida ajustaveis, nao garantias de acuracia.
+Foram conferidos com as fotos do projeto: alimentos do catalogo com soma dos
+alimentos >= 0.95; papeis de parede, superficies e ruido com <= 0.01. Ainda
+precisam ser validados com fotos reais da camera da balanca. O bloco `domain`
+da resposta traz os valores calculados, para ajudar no ajuste.
+
+**Configuracao do usuario.** Fica na coluna `"User".require_manual_food_selection`
+(`BOOLEAN NOT NULL DEFAULT FALSE`). Ela e criada no startup por
+`ensure_user_settings_schema` e documentada em
+`migrations/2026-11-28_user_manual_food_selection.sql`.
+
+```bash
+curl http://localhost:8000/user/2/settings
+# {"message":"User settings getted successfully","success":true,"data":{"require_manual_food_selection":false}}
+
+curl -X PATCH http://localhost:8000/user/2/settings \
+  -H "Content-Type: application/json" -d '{"require_manual_food_selection": true}'
+# {"message":"User settings updated successfully","success":true,"data":{"require_manual_food_selection":true}}
+```
+
+O `PATCH` aceita somente esse campo, com booleano JSON. Outros campos, `"true"`,
+`1` ou `null` retornam 422. Um usuario inexistente retorna 404.
+
+**Respostas** (valores reais do SigLIP, listas encurtadas). O contrato antigo
+foi preservado: `items[].recognized_food` (externo) contem `confidence`,
+`predictions` e o alimento em `.recognized_food` (interno: `food_id`,
+`food_name`, `nutrients[]`). Os campos novos sao `is_food`, `rejection_reason`,
+`manual_selection_required`, `manual_selection_reasons`, `candidates` e `domain`.
+
+Selecao manual (confianca 0.479 e margem 0.095), com `weight=200`:
+
+```json
+{"changed": false, "first_image": true, "items": [{"bbox": null, "recognized_food": {
+  "model": "SigLIP", "language": "EN/PT-BR",
+  "recognized_food": {"message": "Food found in the database.", "source": "food", "food_id": 24,
+    "food_name": "Fígado de frango, grelhado", "category_id": 3, "brand_id": null,
+    "nutrients": [{"nutrient_id": 10, "name": "Proteinas", "amount": 57.4, "unit": "g"}]},
+  "confidence": 0.4792,
+  "predictions": [{"label": "Fígado de frango, grelhado", "model_label": "an image of grilled chicken liver",
+    "source": "food", "food_id": 24, "confidence": 0.4792}],
+  "is_food": true, "rejection_reason": null,
+  "manual_selection_required": true, "manual_selection_reasons": ["low_confidence", "ambiguous"],
+  "candidates": [
+    {"food_id": 24, "food_name": "Fígado de frango, grelhado", "source": "food", "category_id": 3,
+     "brand_id": null, "confidence": 0.4792, "nutrients": [{"nutrient_id": 10, "name": "Proteinas", "amount": 57.4, "unit": "g"}]},
+    {"food_id": 22, "food_name": "Coração de frango, grelhado", "source": "food", "category_id": 3,
+     "brand_id": null, "confidence": 0.3842, "nutrients": [{"nutrient_id": 10, "name": "Proteinas", "amount": 44.8, "unit": "g"}]}],
+  "domain": {"food_probability": 0.9999, "non_food_probability": 0.0001,
+    "top_negative_prompt": "an image of a table with no food", "top_negative_probability": 0.00005,
+    "margin": 0.095, "is_ambiguous": true,
+    "thresholds": {"neg_max": 0.5, "food_min": 0.35, "min_margin": 0.1, "min_auto_confidence": 0.7}}}}]}
+```
+
+O reconhecimento automatico tem o mesmo formato, com
+`"manual_selection_required": false` e `"manual_selection_reasons": []`.
+`candidates` continua presente (ate 5). Sem `weight`, nem o alimento nem os
+candidatos trazem `nutrients`, como antes.
+
+Imagem rejeitada (superficie cinza):
+
+```json
+{"changed": false, "first_image": true, "items": [{"bbox": null, "recognized_food": {
+  "model": "SigLIP", "language": "EN/PT-BR",
+  "recognized_food": null, "confidence": 0.0002, "predictions": [],
+  "is_food": false, "rejection_reason": "not_food",
+  "manual_selection_required": false, "manual_selection_reasons": [], "candidates": [],
+  "domain": {"food_probability": 0.0002, "non_food_probability": 0.9998,
+    "top_negative_prompt": "an image of an empty surface", "top_negative_probability": 0.9492,
+    "margin": null, "is_ambiguous": false,
+    "thresholds": {"neg_max": 0.5, "food_min": 0.35, "min_margin": 0.1, "min_auto_confidence": 0.7}}}}]}
+```
+
+Na rejeicao, `confidence` e a probabilidade de dominio de alimento
+(`food_probability`), pois nao ha alimento cuja confianca relativa pudesse ser
+informada. Nenhum `food_id`, `food_name`, nutriente ou candidato e retornado.
+
+**Limitacao de compatibilidade com o firmware atual.** Quando uma imagem nao
+contem alimento, o backend retorna HTTP 200 com o `recognized_food` interno
+nulo. O firmware atual nao tem tratamento especifico para esse caso e exibe a
+mensagem generica `JSON invalido ou sem alimento`. Melhorar essa mensagem
+depende de uma futura alteracao no firmware. Para os casos com alimento, o
+firmware ja interpreta `manual_selection_required` (que tem prioridade sobre o
+limite de 70% local) e `candidates` (ate 5).
 
 ## Observacoes Importantes
 

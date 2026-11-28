@@ -7,9 +7,14 @@ import binascii
 import os
 import cv2
 
+import math
+import struct
+from dataclasses import dataclass, field
+
 from application.controller.food_controller import get_food_nutrients_by_weight
 from application.models.application_models import Food
 from shared.database import build_model_label
+from shared.recognition_config import RecognitionThresholds, load_recognition_thresholds
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
@@ -125,6 +130,43 @@ model = None
 # codificados uma unica vez; em cada requisicao so a imagem passa pelo modelo.
 # Como a chave e o proprio texto, um prompt editado gera um embedding novo.
 _text_embedding_cache: dict[str, torch.Tensor] = {}
+
+# Limiares do reconhecimento (shared/recognition_config.py). Lidos e validados
+# uma unica vez, na importacao deste modulo (startup da API): valor invalido
+# interrompe a inicializacao.
+RECOGNITION_THRESHOLDS: RecognitionThresholds = load_recognition_thresholds()
+
+# Limite de candidatos da tela de selecao manual do firmware
+# (FOOD_RECOGNITION_CANDIDATES_MAX).
+MAX_MANUAL_CANDIDATES = 5
+
+# ----------------------------
+# PROMPTS NEGATIVOS (deteccao de imagem sem alimento)
+# ----------------------------
+# Mesmo padrao linguistico dos prompts positivos ("an image of ...", ver
+# shared.database.DEFAULT_FOOD_MODEL_LABELS). Cobrem situacoes variadas em que
+# nao ha alimento: objetos, superficies e ambientes, maos e utensilios vazios.
+# Sao codificados pelo MESMO modelo e entram no _text_embedding_cache na
+# primeira requisicao (as seguintes so reutilizam os vetores).
+NEGATIVE_PROMPTS: tuple[str, ...] = (
+    "an image of an object that is not food",
+    "an image of a non-edible object",
+    "an image of an empty plate",
+    "an image of an empty bowl",
+    "an image of a table with no food",
+    "an image of an empty surface",
+    "an image of a wall or furniture",
+    "an image of a computer keyboard",
+    "an image of an electronic device",
+    "an image of a person's hand without food",
+    "an image of kitchen utensils without food",
+    "an image of an empty kitchen scale",
+    "an image of a room interior",
+    "an image of a landscape",
+    "an image of plastic packaging",
+    "an image of paper or documents",
+    "a blurry image with nothing recognizable",
+)
 
 # ----------------------------
 # IMAGE RECOGNITION
@@ -540,13 +582,23 @@ def recognize_changed_foods(
     db: Session,
     weight: float | None = None,
     user_id: int | None = None,
+    require_manual_selection: bool = False,
 ):
     crop_path, bbox = find_changed_region(prev_path, curr_path)
 
     with open(crop_path, "rb") as crop_file:
         crop_bytes = crop_file.read()
 
-    recognition = image_recognition_endpoint(crop_bytes, db, weight=weight, user_id=user_id)
+    # A decisao (alimento / rejeicao / selecao manual) e tomada sobre o RECORTE
+    # efetivamente reconhecido: uma regiao alterada contendo so a mao, o fundo
+    # ou um objeto e rejeitada mesmo que outra parte da imagem tenha alimento.
+    recognition = image_recognition_endpoint(
+        crop_bytes,
+        db,
+        weight=weight,
+        user_id=user_id,
+        require_manual_selection=require_manual_selection,
+    )
 
     return {
         "changed": True,
@@ -691,6 +743,175 @@ def _score_candidates(image: Image.Image, texts: list[str]) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
+# Decisao do reconhecimento (logica central, usada pelos dois endpoints)
+# ---------------------------------------------------------------------------
+#
+# Uma unica passada do SigLIP pontua, com os MESMOS logits e a MESMA escala
+# (logit_scale/logit_bias), os prompts positivos (alimentos candidatos) e os
+# prompts negativos (NEGATIVE_PROMPTS). Dessa passada saem DUAS metricas que
+# nao se misturam:
+#
+#   A. Probabilidade de dominio - softmax CONJUNTO (alimentos + negativos).
+#      Decide se a imagem tem evidencia de alimento:
+#        - top_negative_probability: prompt negativo mais provavel (regra 1);
+#        - food_probability: massa somada de todos os alimentos (regra 2).
+#      A soma (e nao o maximo) dos alimentos e usada porque alimentos parecidos
+#      (ex.: os varios cortes de frango) dividem a probabilidade entre si.
+#
+#   B. Confianca de reconhecimento - softmax RESTRITO aos alimentos. E o
+#      significado historico do campo "confidence" (o mesmo usado pelo limite
+#      de 70% do firmware). Renormalizar o softmax conjunto somente sobre os
+#      alimentos (p_i / soma dos alimentos) e matematicamente identico ao
+#      softmax calculado apenas com os alimentos, entao a confianca nao muda
+#      com a inclusao dos prompts negativos.
+#
+# Hierarquia (a primeira que se aplica decide):
+#   1. top_negative_probability >= RECOGNITION_NEG_MAX  -> rejeita (not_food)
+#   2. food_probability < RECOGNITION_FOOD_MIN          -> rejeita (low_food_score)
+#   3. preferencia do usuario (require_manual_food_selection) -> selecao manual
+#   4. confianca < RECOGNITION_MIN_AUTO_CONFIDENCE      -> selecao manual
+#   5. margem top1-top2 < RECOGNITION_MIN_MARGIN        -> ambiguo, selecao manual
+#   6. nenhuma das anteriores                           -> reconhecimento automatico
+# Uma imagem rejeitada nunca gera alimento nem candidatos, qualquer que seja a
+# preferencia do usuario. Com um unico candidato nao existe segundo colocado:
+# a margem fica None e a regra 5 nao se aplica (nao se inventa margem); as
+# regras de dominio e de confianca continuam valendo.
+
+REJECTION_NOT_FOOD = "not_food"
+REJECTION_LOW_FOOD_SCORE = "low_food_score"
+
+MANUAL_REASON_USER_PREFERENCE = "user_preference"
+MANUAL_REASON_LOW_CONFIDENCE = "low_confidence"
+MANUAL_REASON_AMBIGUOUS = "ambiguous"
+
+
+def _float32(value: float) -> float:
+    """Arredonda para float32: o firmware compara (float)confidence < 0.70f.
+
+    Sem isso, 0.70 exato (float32 0.69999999) seria "abaixo do limite" no
+    backend e "automatico" no firmware.
+    """
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+@dataclass
+class RecognitionDecision:
+    """Resultado de _decide_recognition (indices referem-se a lista de candidatos)."""
+
+    is_food: bool
+    rejection_reason: str | None
+    food_probability: float
+    non_food_probability: float
+    top_negative_prompt: str | None
+    top_negative_probability: float
+    confidences: list[float] = field(default_factory=list)
+    ranking: list[int] = field(default_factory=list)
+    confidence: float | None = None
+    margin: float | None = None
+    is_ambiguous: bool = False
+    manual_selection_required: bool = False
+    manual_selection_reasons: list[str] = field(default_factory=list)
+
+
+def _decide_recognition(
+    probabilities: list[float],
+    positive_count: int,
+    negative_prompts: tuple[str, ...] | list[str] = NEGATIVE_PROMPTS,
+    require_manual_selection: bool = False,
+    thresholds: RecognitionThresholds | None = None,
+) -> RecognitionDecision:
+    """Aplica as regras de rejeicao, ambiguidade e selecao manual.
+
+    probabilities: softmax conjunto na ordem [alimentos..., negativos...]
+    (saida de _score_candidates para positive_texts + NEGATIVE_PROMPTS).
+    """
+    thresholds = thresholds or RECOGNITION_THRESHOLDS
+    negative_count = len(negative_prompts)
+
+    if positive_count <= 0:
+        raise ValueError("Ao menos um alimento candidato e necessario para o reconhecimento.")
+    if len(probabilities) != positive_count + negative_count:
+        raise RuntimeError(
+            f"Pontuacoes inconsistentes: {len(probabilities)} recebidas, "
+            f"{positive_count + negative_count} esperadas."
+        )
+    # Falha numerica do modelo e erro de infraestrutura, nunca "imagem sem alimento".
+    if any(not math.isfinite(p) or p < 0.0 for p in probabilities):
+        raise RuntimeError("O modelo devolveu pontuacoes invalidas (NaN, infinito ou negativas).")
+
+    positives = probabilities[:positive_count]
+    negatives = probabilities[positive_count:]
+    total = sum(probabilities)
+    if total <= 0.0:
+        raise RuntimeError("O modelo devolveu pontuacoes nulas para todos os prompts.")
+
+    # Metrica A: probabilidade de dominio (softmax conjunto)
+    food_probability = sum(positives) / total
+    top_negative_index = max(range(negative_count), key=lambda i: negatives[i]) if negatives else None
+    top_negative_probability = negatives[top_negative_index] / total if negatives else 0.0
+
+    decision = RecognitionDecision(
+        is_food=True,
+        rejection_reason=None,
+        food_probability=food_probability,
+        non_food_probability=max(0.0, 1.0 - food_probability),
+        top_negative_prompt=negative_prompts[top_negative_index] if negatives else None,
+        top_negative_probability=top_negative_probability,
+    )
+
+    if negatives and top_negative_probability >= thresholds.neg_max:
+        decision.is_food = False
+        decision.rejection_reason = REJECTION_NOT_FOOD
+        return decision
+    if food_probability < thresholds.food_min:
+        decision.is_food = False
+        decision.rejection_reason = REJECTION_LOW_FOOD_SCORE
+        return decision
+
+    # Metrica B: confianca de reconhecimento (softmax restrito aos alimentos)
+    positive_total = sum(positives)
+    decision.confidences = [p / positive_total for p in positives]
+    # ordem decrescente de confianca; empate mantem a ordem dos candidatos
+    decision.ranking = sorted(range(positive_count), key=lambda i: -decision.confidences[i])
+    decision.confidence = decision.confidences[decision.ranking[0]]
+
+    if positive_count >= 2:
+        decision.margin = decision.confidence - decision.confidences[decision.ranking[1]]
+        decision.is_ambiguous = decision.margin < thresholds.min_margin
+
+    reasons = []
+    if require_manual_selection:
+        reasons.append(MANUAL_REASON_USER_PREFERENCE)
+    if _float32(decision.confidence) < _float32(thresholds.min_auto_confidence):
+        reasons.append(MANUAL_REASON_LOW_CONFIDENCE)
+    if decision.is_ambiguous:
+        reasons.append(MANUAL_REASON_AMBIGUOUS)
+
+    decision.manual_selection_reasons = reasons
+    decision.manual_selection_required = bool(reasons)
+    return decision
+
+
+def _domain_metadata(decision: RecognitionDecision, thresholds: RecognitionThresholds | None = None) -> dict:
+    """Diagnostico da decisao (nao contem nome nem id de alimento)."""
+    thresholds = thresholds or RECOGNITION_THRESHOLDS
+    return {
+        "food_probability": decision.food_probability,
+        "non_food_probability": decision.non_food_probability,
+        "top_negative_prompt": decision.top_negative_prompt,
+        "top_negative_probability": decision.top_negative_probability,
+        "margin": decision.margin,
+        "is_ambiguous": decision.is_ambiguous,
+        "thresholds": {
+            "neg_max": thresholds.neg_max,
+            "food_min": thresholds.food_min,
+            "min_margin": thresholds.min_margin,
+            "min_auto_confidence": thresholds.min_auto_confidence,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Reconhecimento
 # ---------------------------------------------------------------------------
 
@@ -700,6 +921,7 @@ def image_recognition_endpoint(
     top_k: int = 3,
     weight: float | None = None,
     user_id: int | None = None,
+    require_manual_selection: bool = False,
 ):
     image_bytes = _normalize_image_bytes(image_data)
 
@@ -713,37 +935,127 @@ def image_recognition_endpoint(
     if not candidates:
         raise HTTPException(status_code=404, detail="No foods available for recognition.")
 
-    top_k = min(top_k, len(candidates))
+    positive_texts = [candidate["model_label"] for candidate in candidates]
+    probabilities = _score_candidates(image, positive_texts + list(NEGATIVE_PROMPTS))
+    decision = _decide_recognition(
+        probabilities.detach().cpu().tolist(),
+        len(candidates),
+        require_manual_selection=require_manual_selection,
+    )
 
-    probs = _score_candidates(image, [candidate["model_label"] for candidate in candidates])
-    top_probs, top_idx = torch.topk(probs, k=top_k)
+    if not decision.is_food:
+        return build_rejected_recognition(decision)
 
-    top_confidences = top_probs.detach().cpu().tolist()
-    top_indices = top_idx.detach().cpu().tolist()
+    nutrients_cache: dict[int, list] = {}
 
     predictions = [
         {
-            "label": candidates[int(index)]["name"],
-            "model_label": candidates[int(index)]["model_label"],
-            "source": candidates[int(index)]["source"],
-            "food_id": candidates[int(index)]["food_id"],
-            "confidence": float(prob)
+            "label": candidates[index]["name"],
+            "model_label": candidates[index]["model_label"],
+            "source": candidates[index]["source"],
+            "food_id": candidates[index]["food_id"],
+            "confidence": decision.confidences[index],
         }
-        for prob, index in zip(top_confidences, top_indices)
+        for index in decision.ranking[: min(top_k, len(candidates))]
     ]
 
-    recognized_food = build_recognized_food(db, candidates[int(top_indices[0])], weight)
+    best = candidates[decision.ranking[0]]
+    recognized_food = build_recognized_food(db, best, weight, nutrients_cache)
 
     return {
         "model": MODEL_NAME,
         "language": LABEL_LANGUAGE,
         "recognized_food": recognized_food,
-        "confidence": predictions[0]["confidence"],
-        "predictions": predictions
+        "confidence": decision.confidence,
+        "predictions": predictions,
+        "is_food": True,
+        "rejection_reason": None,
+        "manual_selection_required": decision.manual_selection_required,
+        "manual_selection_reasons": decision.manual_selection_reasons,
+        "candidates": build_manual_candidates(db, candidates, decision, weight, nutrients_cache),
+        "domain": _domain_metadata(decision),
     }
 
 
-def build_recognized_food(db: Session, candidate: dict, weight: float | None = None):
+def build_rejected_recognition(decision: RecognitionDecision) -> dict:
+    """Imagem sem alimento: mesmo contrato (items[].recognized_food), sem alimento.
+
+    O objeto interno recognized_food e null e nao ha food_id, food_name,
+    nutrientes nem candidatos. "confidence" traz a probabilidade de dominio de
+    alimento (food_probability), pois nao existe alimento reconhecido cuja
+    confianca relativa pudesse ser informada. manual_selection_required e
+    false porque nao ha alimento valido para escolher; a rejeicao prevalece
+    sobre a preferencia de selecao manual do usuario.
+    """
+    return {
+        "model": MODEL_NAME,
+        "language": LABEL_LANGUAGE,
+        "recognized_food": None,
+        "confidence": decision.food_probability,
+        "predictions": [],
+        "is_food": False,
+        "rejection_reason": decision.rejection_reason,
+        "manual_selection_required": False,
+        "manual_selection_reasons": [],
+        "candidates": [],
+        "domain": _domain_metadata(decision),
+    }
+
+
+def _nutrients_for(db: Session, food_id: int, weight: float, cache: dict[int, list] | None) -> list:
+    if cache is not None and food_id in cache:
+        return cache[food_id]
+    nutrients = get_food_nutrients_by_weight(db, food_id, weight)["nutrients"]
+    if cache is not None:
+        cache[food_id] = nutrients
+    return nutrients
+
+
+def build_manual_candidates(
+    db: Session,
+    candidates: list[dict],
+    decision: RecognitionDecision,
+    weight: float | None = None,
+    nutrients_cache: dict[int, list] | None = None,
+) -> list[dict]:
+    """Melhores alimentos (ate MAX_MANUAL_CANDIDATES) para a selecao manual.
+
+    Somente alimentos reais do banco, em ordem decrescente de confianca, sem
+    repetir food_id. Com peso, os nutrientes de cada candidato sao escalados
+    por get_food_nutrients_by_weight (mesmo formato do alimento reconhecido);
+    sem peso, segue o padrao do alimento reconhecido (sem "nutrients").
+    """
+    selected = []
+    seen_ids = set()
+    for index in decision.ranking:
+        candidate = candidates[index]
+        if candidate["food_id"] in seen_ids:
+            continue
+        seen_ids.add(candidate["food_id"])
+
+        entry = {
+            "food_id": candidate["food_id"],
+            "food_name": candidate["name"],
+            "source": candidate["source"],
+            "category_id": candidate["category_id"],
+            "brand_id": candidate["brand_id"],
+            "confidence": decision.confidences[index],
+        }
+        if weight is not None:
+            entry["nutrients"] = _nutrients_for(db, candidate["food_id"], weight, nutrients_cache)
+        selected.append(entry)
+
+        if len(selected) >= MAX_MANUAL_CANDIDATES:
+            break
+    return selected
+
+
+def build_recognized_food(
+    db: Session,
+    candidate: dict,
+    weight: float | None = None,
+    nutrients_cache: dict[int, list] | None = None,
+):
     """Monta o alimento reconhecido; com peso, inclui os nutrientes ajustados."""
     recognized_food = {
         "message": "Food found in the database.",
@@ -755,8 +1067,6 @@ def build_recognized_food(db: Session, candidate: dict, weight: float | None = N
     }
 
     if weight is not None:
-        nutrient_amounts = get_food_nutrients_by_weight(db, candidate["food_id"], weight)
-        recognized_food["nutrients"] = nutrient_amounts["nutrients"]
+        recognized_food["nutrients"] = _nutrients_for(db, candidate["food_id"], weight, nutrients_cache)
 
     return recognized_food
-

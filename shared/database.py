@@ -453,6 +453,27 @@ def ensure_full_name_schema():
         with engine.begin() as connection:
             connection.execute(text(statement))
 
+def ensure_user_settings_schema():
+    """Ensures that User has the require_manual_food_selection column.
+
+    Individual preference that forces the manual food selection on every
+    recognition. create_all() never alters existing tables, so databases
+    created before (and smart-balance.sql) need this column. It is added as
+    NOT NULL DEFAULT FALSE: existing users get FALSE (the previous behavior)
+    and, because the column is only added when missing, values already saved
+    are never overwritten. Safe to run on every startup.
+    """
+    columns = {column["name"] for column in inspect(engine).get_columns("User")}
+    if "require_manual_food_selection" in columns:
+        return
+
+    statement = ('ALTER TABLE "User" ADD COLUMN IF NOT EXISTS '
+                 'require_manual_food_selection BOOLEAN NOT NULL DEFAULT FALSE')
+    if engine.dialect.name != "postgresql":
+        statement = statement.replace(" IF NOT EXISTS", "")
+    with engine.begin() as connection:
+        connection.execute(text(statement))
+
 def ensure_food_nutrient_association_schema():
     """"Ensures that the Food_Nutrient association table has a composite primary key on (nutrient_id, food_id), adding it if necessary."""
     inspector = inspect(engine)
@@ -481,6 +502,7 @@ def initialize_database():
     ensure_food_user_schema()
     ensure_diet_schema()
     ensure_full_name_schema()
+    ensure_user_settings_schema()
     migrate_created_foods_into_food()
     seed_categories()
     seed_nutrients()

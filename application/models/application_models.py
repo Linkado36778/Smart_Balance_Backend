@@ -3,7 +3,7 @@
 from typing import Optional
 from datetime import datetime
 
-from sqlalchemy import ForeignKey
+from sqlalchemy import ForeignKey, false
 from sqlalchemy.orm import Mapped, DeclarativeBase, MappedAsDataclass, mapped_column
 
 # pylint: disable=unsubscriptable-object
@@ -138,6 +138,11 @@ class User(Base):
         ForeignKey("Nutricionist.id"), index=True, default=None
     )
     full_name: Mapped[Optional[str]] = mapped_column(default=None)
+    # Preferencia individual: quando True, todo reconhecimento de alimento exige
+    # confirmacao manual (GET/PATCH /user/{user_id}/settings)
+    require_manual_food_selection: Mapped[bool] = mapped_column(
+        default=False, server_default=false()
+    )
 
 
 class Meal(Base):

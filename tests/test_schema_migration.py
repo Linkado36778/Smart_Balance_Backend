@@ -172,3 +172,63 @@ def test_adds_missing_pairing_columns_and_status_works(client):
     response = client.get(f"/pairing/{data['pairing_id']}/status", headers={"X-Pairing-Token": data["poll_token"]})
     assert response.status_code == 200, response.text
     assert response.json()["data"]["status"] == "pending"
+
+
+def test_user_settings_column_is_idempotent_and_preserves_values(client, make_user):
+    """Teste 16: ensure_user_settings_schema / initialize_database repetidos."""
+    from shared.database import ensure_user_settings_schema, initialize_database
+
+    def user_columns():
+        return {column["name"]: column for column in inspect(engine).get_columns("User")}
+
+    # banco antigo (sem a coluna): usuarios existentes recebem FALSE
+    existing = make_user()
+    with engine.begin() as connection:
+        connection.execute(text('ALTER TABLE "User" DROP COLUMN IF EXISTS require_manual_food_selection'))
+    assert "require_manual_food_selection" not in user_columns()
+
+    ensure_user_settings_schema()
+    column = user_columns()["require_manual_food_selection"]
+    assert column["nullable"] is False and "false" in str(column["default"]).lower()
+    with engine.connect() as connection:
+        assert connection.execute(text(
+            'SELECT require_manual_food_selection FROM "User" WHERE id = :id'), {"id": existing["id"]}
+        ).scalar_one() is False
+
+    # valor salvo sobrevive a novas inicializacoes
+    assert client.patch(f"/user/{existing['id']}/settings",
+                        json={"require_manual_food_selection": True}).status_code == 200
+    ensure_user_settings_schema()
+    initialize_database()
+    initialize_database()
+    response = client.get(f"/user/{existing['id']}/settings")
+    assert response.json()["data"] == {"require_manual_food_selection": True}
+
+    # usuario criado depois tambem nasce com FALSE (default do banco e do ORM)
+    with engine.begin() as connection:
+        new_id = connection.execute(text(
+            'INSERT INTO "User" (password, email, birthdate, weight_kg, height_m, sex, created_at, is_active) '
+            "VALUES ('x', 'sql.default@example.test', '1990-01-01', 70, 1.7, 'F', now(), true) RETURNING id"
+        )).scalar_one()
+    assert client.get(f"/user/{new_id}/settings").json()["data"] == {"require_manual_food_selection": False}
+    assert client.get(f"/user/{make_user()['id']}/settings").json()["data"] == {"require_manual_food_selection": False}
+
+
+def test_user_settings_migration_file_is_idempotent():
+    """A migration SQL (UP) pode ser aplicada repetidamente sem erro."""
+    from pathlib import Path
+
+    sql = (Path(__file__).resolve().parents[1] / "migrations"
+           / "2026-11-28_user_manual_food_selection.sql").read_text(encoding="utf-8")
+    # trecho entre as linhas de secao "-- ===== UP =====" e "-- ===== DOWN ====="
+    lines = sql.splitlines()
+    sections = [i for i, line in enumerate(lines) if line.startswith("-- ====")]
+    up = "\n".join(lines[sections[0] + 1:sections[1]])
+    code = "\n".join(line for line in up.splitlines() if not line.strip().startswith("--"))
+    statements = [s.strip() for s in code.split(";") if s.strip() and s.strip() not in ("BEGIN", "COMMIT")]
+    assert statements, "UP vazio"
+    for _ in range(2):
+        with engine.begin() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+    assert "require_manual_food_selection" in {c["name"] for c in inspect(engine).get_columns("User")}

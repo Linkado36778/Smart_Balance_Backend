@@ -245,13 +245,48 @@ class TestRecognitionHappyPath:
         big = Image.effect_noise((4000, 3000), 40).convert("RGB")
         assert post_image(client, user["id"], image_bytes(big)).status_code == 200
 
-    def test_no_threshold_always_returns_a_food(self, client, make_user, db):
-        """Documenta o comportamento atual: nao ha limiar de confianca; ruido tambem recebe um alimento."""
+    def test_non_food_images_are_rejected(self, client, make_user):
+        """SigLIP real: ruido e superficies vazias nao recebem alimento (antes recebiam).
+
+        Imagens sinteticas (o repositorio nao tem fotos de objetos); fotos reais
+        de maos, utensilios e da plataforma ainda precisam de validacao.
+        """
+        from application.controller import food_recognition
+
         user = make_user()
-        noise = Image.effect_noise((224, 224), 120).convert("RGB")
-        response = post_image(client, user["id"], image_bytes(noise))
-        assert response.status_code == 200
-        assert_recognition_payload(response.json()["items"][0]["recognized_food"], db)
+        images = {
+            "ruido": Image.effect_noise((224, 224), 120).convert("RGB"),
+            "superficie branca": Image.new("RGB", (320, 240), (240, 240, 240)),
+            "superficie cinza": Image.new("RGB", (320, 240), (128, 128, 128)),
+            "superficie escura": Image.new("RGB", (320, 240), (5, 5, 5)),
+        }
+        for name, image in images.items():
+            food_recognition.previous_images.clear()
+            response = post_image(client, user["id"], image_bytes(image), weight=150)
+            assert response.status_code == 200, (name, response.text)
+            recognition = response.json()["items"][0]["recognized_food"]
+            assert recognition["recognized_food"] is None, name
+            assert recognition["is_food"] is False and recognition["candidates"] == [], name
+            assert recognition["rejection_reason"] in ("not_food", "low_food_score"), name
+
+    def test_every_dataset_food_image_is_accepted(self, client, make_user, db):
+        """SigLIP real: nenhuma foto de alimento do catalogo e rejeitada pelos prompts negativos."""
+        from application.controller import food_recognition
+
+        user = make_user()
+        for food in db.query(Food).filter(Food.user_id.is_(None), Food.model_label.isnot(None), Food.image_url.isnot(None)):
+            if not (FOOD_IMAGES / food.image_url).exists():
+                continue
+            food_recognition.previous_images.clear()
+            response = post_image(client, user["id"], food_image(db, food.id), filename=food.image_url)
+            assert response.status_code == 200, (food.name, response.text)
+            recognition = response.json()["items"][0]["recognized_food"]
+            assert recognition["is_food"] is True, (food.name, recognition["domain"])
+            assert_recognition_payload(recognition, db)
+            candidates = recognition["candidates"]
+            assert 3 <= len(candidates) <= 5 and candidates[0]["food_id"] == recognition["recognized_food"]["food_id"]
+            if recognition["confidence"] < 0.70:
+                assert recognition["manual_selection_required"] is True, food.name
 
 
 @requires_model
